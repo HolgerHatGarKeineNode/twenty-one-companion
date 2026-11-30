@@ -37,7 +37,19 @@ const ROOT = path.join(__dirname, '..')
 const { SimplePool, useWebSocketImplementation } = require('nostr-tools/pool')
 const { BunkerSigner, parseBunkerInput } = require('nostr-tools/nip46')
 const nip19 = require('nostr-tools/nip19')
-if (typeof WebSocket !== 'undefined') useWebSocketImplementation(WebSocket)
+// nostr-tools 2.26.1 calls ws.close() inside onerror; Node's built-in WebSocket fires
+// error again from close() on a connection that never opened, and one unreachable
+// relay ran the stack out (measured 2026-11-30, v1.14.3 preview). close() runs once.
+if (typeof WebSocket !== 'undefined') {
+  class CloseOnceWebSocket extends WebSocket {
+    close(...args) {
+      if (this.closeCalled) return
+      this.closeCalled = true
+      return super.close(...args)
+    }
+  }
+  useWebSocketImplementation(CloseOnceWebSocket)
+}
 
 // ── Project constants (single source of truth for the links) ────────────────
 const REPO = 'https://github.com/HolgerHatGarKeineNode/twenty-one-companion'
