@@ -250,6 +250,97 @@ const registerAlpineExtensions = () => {
 const registriere = () => {
     registerNostrComponents(window.Alpine);
     registerAlpineExtensions();
+    syncNativeAppearanceWhenFluxIsReady();
+};
+
+/**
+ * Hands the in-app theme to Android, so the status bar icons follow it.
+ *
+ * The theme switch (`$flux.appearance`, owned by the group package) only toggles the `dark`
+ * class inside the WebView. Android colours the status bar icons from the SYSTEM night mode
+ * (`MainActivity.configureStatusBar`, `status_bar_style: auto`). With the app on its default
+ * dark theme and the phone in light mode the icons were black on #0b0b0c — contrast 1.07:1,
+ * measured on the emulator on 2026-11-30. `System.SetAppearance` (NativePHP 4.9.0, PR #733)
+ * sets the per-app night mode through `UiModeManager`; the resulting configuration change
+ * re-runs `configureStatusBar()` and also themes the native date pickers.
+ *
+ * Only inside the app shell: off-device the bridge route answers 503, so the web host and
+ * the browser suite must never send it. Android persists the mode itself, so the last value
+ * sent is remembered and a page load with an unchanged theme sends nothing.
+ */
+const NATIVE_APPEARANCE_KEY = 'companion.native-appearance';
+const NATIVE_APPEARANCE_MODES = ['system', 'light', 'dark'];
+
+/**
+ * Waits for NativePHP's POST body shim (`RequestBodyShim.kt` sets `__nphpPostPatched` in
+ * `onPageFinished`). Android cannot read POST bodies in `shouldInterceptRequest`; a fetch
+ * before the shim reaches Laravel with an empty body and comes back `400 MISSING_METHOD`.
+ * This call runs at registration, i.e. before the page has finished — measured on the
+ * emulator on 2026-11-30: without the wait `System.SetAppearance` never reached the bridge.
+ * Same gate as `postShimReady()` in the group package's `js/core.ts`, which does not export it.
+ * The timeout is an emergency brake, not a guarantee.
+ */
+const nativePostShimReady = async () => {
+    const deadline = Date.now() + 10_000;
+
+    while (window.__nphpPostPatched !== true && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+};
+
+const sendNativeAppearance = async (mode) => {
+    await nativePostShimReady();
+
+    const xsrf = document.cookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;]+)/)?.[1];
+
+    try {
+        const response = await fetch('/_native/api/call', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                ...(xsrf ? { 'X-XSRF-TOKEN': decodeURIComponent(xsrf) } : {}),
+            },
+            body: JSON.stringify({ method: 'System.SetAppearance', params: { mode } }),
+        });
+
+        if (response.ok) {
+            window.localStorage.setItem(NATIVE_APPEARANCE_KEY, mode);
+        }
+    } catch {
+        // Best effort: the next page load tries again, because nothing was remembered.
+    }
+};
+
+const syncNativeAppearance = () => {
+    if (window.__nostrMobile !== true || !window.Flux || !window.Alpine) {
+        return;
+    }
+
+    window.Alpine.effect(() => {
+        const mode = window.Flux.appearance;
+
+        if (!NATIVE_APPEARANCE_MODES.includes(mode) || window.localStorage.getItem(NATIVE_APPEARANCE_KEY) === mode) {
+            return;
+        }
+
+        sendNativeAppearance(mode);
+    });
+};
+
+// The reactive store is created in Flux's own `alpine:init` listener, whose order against
+// ours is not fixed. `window.Flux` alone proves nothing: `@fluxAppearance` puts a plain
+// `{ applyAppearance }` object there before Alpine exists, and an effect over that object
+// tracks nothing — measured 2026-11-30, the call was never sent. Only the store carries
+// `appearance`; until it does, wait for Alpine to finish initialising.
+const syncNativeAppearanceWhenFluxIsReady = () => {
+    if (typeof window.Flux?.appearance === 'string') {
+        syncNativeAppearance();
+
+        return;
+    }
+
+    document.addEventListener('alpine:initialized', syncNativeAppearance, { once: true });
 };
 
 // If Alpine is already running (WebView: the local bundle starts it before this module is
