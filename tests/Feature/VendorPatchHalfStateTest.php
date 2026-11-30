@@ -14,13 +14,15 @@ use Symfony\Component\Process\Process;
  * file left half patched), the deeplink patch (two substitutions, one verified — the
  * script printed "eingeschraenkt" and exited 0 while `pathPrefix="/"` was still in the
  * file, which is the v1.9.4 defect wearing a green light), and `patch_env` phase 3 plus
- * `patch_filechooser_webview`, which are the subject here. The deeplink patch is gone
+ * `patch_filechooser_webview`. Phase 3 is gone since nativephp/mobile 4.9.0 brings the
+ * opcache file cache itself; `patch_filechooser_webview` and the later patches are the
+ * subject here. The deeplink patch is gone
  * since nativephp/mobile 4.4.0 scopes the paths itself; what replaced it is a verify
  * step with no substitutions at all, and its control lives in
  * `tests/Feature/DeeplinkScopingGuardTest.php`.
  *
- * What makes it expensive is the SECOND run: the idempotency guard (`grep -q
- * 'opcache.file_cache'`, `grep -q 'FILE_CHOOSER_REQUEST_CODE'`) is satisfied by
+ * What makes it expensive is the SECOND run: the idempotency guard (e.g. `grep -q
+ * 'FILE_CHOOSER_REQUEST_CODE'`) is satisfied by
  * whichever half landed, so the next run reports `[=]` and the missing half never
  * comes back. Every half-state case below therefore runs the script TWICE and asserts
  * the vendor file is byte-identical to the fixture afterwards — that is the assertion
@@ -65,9 +67,8 @@ const HP_DEEPLINK = 'vendor/nativephp/mobile/src/Concerns/RunsAndroid.php';
 function hpDefaults(): array
 {
     return [
-        // Phase 3 is satisfied by the marker alone, phase 3b is not: it measures WHERE
-        // the wipe sits, so the default has to carry the real 4.3.1 boot shape.
-        HP_ENV => "// opcache.file_cache\n".hpEnvExtraktion()."\n",
+        // No residue of the removed opcache patches, so the cleanup reports `[=]`.
+        HP_ENV => "// LaravelEnvironment.kt\n",
         HP_MAIN => "// FILE_CHOOSER_REQUEST_CODE\n",
         HP_WEBVIEW => "// FILE_CHOOSER_REQUEST_CODE\n// onShowFileChooser\n",
         HP_ICON => '<solid android:color="#000000"/>'."\n",
@@ -184,60 +185,6 @@ function hpRun(string $tree): Process
 | upstream drift, not a random mutilation.
 */
 
-/**
- * The two extraction sites of `LaravelEnvironment.kt`, in the 4.3.1 shape, plus
- * phase 3b in a chosen state. This is the fixture that phase 3b is measured on,
- * because that patch does not ask WHETHER its marker is in the file but WHERE.
- *
- * `initialize()` is the cold boot path — MainActivity calls it twice.
- * `initializeForBackground()` has zero callers in 4.3.1, in 4.5.1 (re-measured
- * 2026-09-22 over the vendor template and the generated project) and in the
- * generated project; it is in here because it carries the second extraction site,
- * and because it is exactly where both the 3.3.7 and the 4.3.1 anchor ended up
- * after the rewrites that drifted them.
- *
- * @param  bool  $kaltstartAnker  false renames the RESULT variable of the cold
- *                                boot extraction, the one drift the anchor cannot
- *                                bridge — the case in which the patch must fail
- *                                instead of quietly settling for the background
- *                                path again. Until 2026-09-22 this branch renamed
- *                                the CALLED FUNCTION instead, which the anchor now
- *                                survives on purpose: 4.5.1 replaced the call on
- *                                that line with `didBundle || didPending`, and a
- *                                patch that breaks on the right-hand side breaks
- *                                on every upstream that touches it.
- * @param  string  $wipe  'beide' | 'keiner' | 'hintergrund' | 'kaltstart'
- */
-function hpEnvExtraktion(bool $kaltstartAnker = true, string $wipe = 'beide'): string
-{
-    $wipeZeile = 'if (didExtract) runCatching { } // OPTIMIZE-opcache-wipe';
-    $kalt = $kaltstartAnker
-        ? 'val didExtract = extractLaravelBundleUnlocked()'
-        : 'val extracted = extractLaravelBundleUnlocked()';
-
-    $zeilen = [
-        '    fun initialize() {',
-        '        extractionLock.withLock {',
-        '            '.$kalt,
-    ];
-    if (in_array($wipe, ['beide', 'kaltstart'], true)) {
-        $zeilen[] = '            '.$wipeZeile;
-    }
-    $zeilen[] = '            setupEnvironment(didExtract)';
-    $zeilen[] = '        }';
-    $zeilen[] = '    }';
-    $zeilen[] = '';
-    $zeilen[] = '    fun initializeForBackground() {';
-    $zeilen[] = '        val didExtract = extractLaravelBundle()';
-    if (in_array($wipe, ['beide', 'hintergrund'], true)) {
-        $zeilen[] = '        '.$wipeZeile;
-    }
-    $zeilen[] = '        setupEnvironment(didExtract)';
-    $zeilen[] = '    }';
-
-    return implode("\n", $zeilen);
-}
-
 /** Line number (1-based) of the first line carrying $needle, 0 when absent. */
 function hpZeileMit(string $inhalt, string $needle): int
 {
@@ -248,39 +195,6 @@ function hpZeileMit(string $inhalt, string $needle): int
     }
 
     return 0;
-}
-
-/**
- * `patch_env` phase 3 inserts at TWO independent anchors: the `mkdirs()` call before
- * `val phpIni = """`, and the opcache directives after the `openssl.cafile=` line.
- */
-function hpEnvKotlin(bool $phpIniAnchor = true, bool $cafileAnchor = true): string
-{
-    $phpIni = $phpIniAnchor
-        ? '                val phpIni = """'
-        : '                val phpIni = buildString {';
-    $cafile = $cafileAnchor
-        ? 'openssl.cafile="${context.filesDir.absolutePath}/$CACERT_FILE"'
-        : 'curl.capath="${context.filesDir.absolutePath}"';
-    // Phase 3b is already applied here, so the measurement is about phase 3 alone.
-    $extraktion = hpEnvExtraktion();
-
-    return <<<KT
-        package com.nativephp.mobile.bridge
-
-        class LaravelEnvironment {
-        {$extraktion}
-
-            private fun writePhpIni() {
-        {$phpIni}
-        curl.cainfo="\${context.filesDir.absolutePath}/\$CACERT_FILE"
-        {$cafile}
-        """
-                File(context.filesDir, PHP_INI_FILE).writeText(phpIni)
-            }
-        }
-
-        KT;
 }
 
 /**
@@ -462,149 +376,42 @@ function hpIcon(int $whites = 1): string
 
 /*
 |--------------------------------------------------------------------------
-| patch_env — phase 3, one awk pass, two independent anchors
+| entferne_opcache_altlast — what is left of phases 3 and 3b
 |--------------------------------------------------------------------------
+|
+| NativePHP 4.9.0 brings the opcache file cache and its wipe on extraction itself
+| (PR #764), so both patches are gone. A template or project patched by an earlier
+| run still carries our wipe line; the cleanup takes exactly that line out.
 */
 
-it('rolls the vendor file back when only one half of the opcache patch lands', function (string $file, string $expectedError): void {
-    hpSandbox($this->tree, [HP_ENV => $file]);
+it('removes the wipe line an earlier run left behind and nothing else', function (): void {
+    $upstream = "    fun initialize() {\n        val didExtract = didBundle || didPending\n        setupEnvironment(forceCertRefresh = didExtract)\n    }\n";
+    $residue = "        if (didExtract) runCatching { } // OPTIMIZE-opcache-wipe: kein stale Bytecode bei Updates\n";
+    hpSandbox($this->tree, [HP_ENV => str_replace("didPending\n", "didPending\n".$residue, $upstream)]);
 
-    $first = hpRun($this->tree);
+    $process = hpRun($this->tree);
 
-    expect($first->getExitCode())->toBe(1)
-        ->and($first->getErrorOutput())->toContain($expectedError)
-        ->and($first->getErrorOutput())->toContain('kein Halbstand')
-        ->and(File::get($this->tree.'/'.HP_ENV))->toBe($file);
+    expect($process->getExitCode())->toBe(0)
+        ->and($process->getOutput())->toContain('[+] opcache-Altlast entfernt')
+        ->and(File::get($this->tree.'/'.HP_ENV))->toBe($upstream);
 
-    // The expensive part is the re-run: a residue of the first attempt satisfies
-    // `grep -q 'opcache.file_cache'`, the run reports `[=]` and the missing half never
-    // returns. In the other direction the residue is a second `mkdirs()` line.
     $second = hpRun($this->tree);
 
-    expect($second->getExitCode())->toBe(1)
-        ->and($second->getOutput())->not->toContain('[=] Phase 3 opcache.file_cache bereits gesetzt')
-        ->and(File::get($this->tree.'/'.HP_ENV))->toBe($file);
-})->with([
-    'mkdirs anchor gone, ini directives land' => [
-        hpEnvKotlin(phpIniAnchor: false),
-        'Anker 1 (val phpIni) nicht getroffen',
-    ],
-    'ini anchor gone, mkdirs lands' => [
-        hpEnvKotlin(cafileAnchor: false),
-        'Anker 2 (openssl.cafile) nicht getroffen',
-    ],
-]);
-
-it('applies both halves of the opcache patch when both anchors are there', function (): void {
-    hpSandbox($this->tree, [HP_ENV => hpEnvKotlin()]);
-
-    $process = hpRun($this->tree);
-    $patched = File::get($this->tree.'/'.HP_ENV);
-
-    expect($process->getExitCode())->toBe(0)
-        ->and($process->getOutput())->toContain('[+] Phase 3 opcache.file_cache')
-        ->and($patched)->toContain('mkdirs() // OPTIMIZE')
-        ->and($patched)->toContain('opcache.file_cache=');
+    expect($second->getOutput())->toContain('[=] keine opcache-Altlast')
+        ->and(File::get($this->tree.'/'.HP_ENV))->toBe($upstream);
 });
 
-/*
-|--------------------------------------------------------------------------
-| patch_env phase 3b — the wipe has to sit ON the executed boot path
-|--------------------------------------------------------------------------
-|
-| A different failure from the ones above, and a worse one: nothing is half
-| applied here, the patch lands completely — on a line that is never executed.
-|
-| Under 3.3.7 the anchor `val didExtract = extractLaravelBundle()` sat inside
-| `initialize()`, the cold boot path. 4.3.1 rewrote that path to
-| `extractionLock.withLock { extractLaravelBundleUnlocked() }`, so the old anchor
-| only matched inside `initializeForBackground()` — a function with zero callers.
-| The wipe went from covering the only live extraction path to covering none, and
-| kept printing `[+]`. With `validate_timestamps=0` and the file cache in filesDir
-| (survives app updates), that is bytecode of the previous version meeting the new
-| bundle — the one case the patch exists for.
-|
-| It happened a second time in 4.5.1 (2026-09-22): the cold boot path now composes
-| its result from two sources — `val didExtract = didBundle || didPending` — so the
-| 4.3.1 anchor `val didExtract = extractLaravelBundle[Unlocked]()` again matched
-| only inside `initializeForBackground()`, still callerless. This time the position
-| check caught it and the run went red. The anchor is therefore the result line
-| `val didExtract = ` alone; what stands on its right-hand side is upstream's
-| business.
-|
-| The measurement is therefore positional, and so are these tests: presence of the
-| marker proves nothing.
-*/
-
-it('puts the wipe on the cold boot path, not merely somewhere in the file', function (): void {
-    hpSandbox($this->tree, [HP_ENV => "// opcache.file_cache\n".hpEnvExtraktion(wipe: 'keiner')."\n"]);
-
-    $process = hpRun($this->tree);
-    $patched = File::get($this->tree.'/'.HP_ENV);
-
-    $kaltstart = hpZeileMit($patched, 'val didExtract = extractLaravelBundleUnlocked()');
-    $wipeDanach = hpZeileMit($patched, 'OPTIMIZE-opcache-wipe');
-
-    expect($process->getExitCode())->toBe(0)
-        ->and($process->getOutput())->toContain('[+] Phase 3b opcache-Wipe bei Extraktion')
-        // The wipe directly follows the extraction of the cold boot path — before
-        // setupEnvironment() recreates the opcache directory and before artisan runs.
-        ->and($kaltstart)->toBeGreaterThan(0)
-        ->and($wipeDanach)->toBe($kaltstart + 1)
-        // and the second extraction site is covered as well, so a future upstream
-        // that wires initializeForBackground() up again does not open a hole.
-        ->and(substr_count($patched, 'OPTIMIZE-opcache-wipe'))->toBe(2);
-});
-
-it('re-patches a wipe that only covers the dead background path instead of calling it done', function (): void {
-    // The state every checkout patched before 2026-09-01 is in: marker present,
-    // cold boot path uncovered. `grep -q` would report `[=]` here and cement it.
-    hpSandbox($this->tree, [HP_ENV => "// opcache.file_cache\n".hpEnvExtraktion(wipe: 'hintergrund')."\n"]);
-
-    $process = hpRun($this->tree);
-    $patched = File::get($this->tree.'/'.HP_ENV);
-
-    $kaltstart = hpZeileMit($patched, 'val didExtract = extractLaravelBundleUnlocked()');
-
-    expect($process->getExitCode())->toBe(0)
-        ->and($process->getOutput())->toContain('[+] Phase 3b opcache-Wipe neu gesetzt')
-        ->and($process->getOutput())->not->toContain('[=] Phase 3b opcache-Wipe bereits vorhanden')
-        ->and(hpZeileMit($patched, 'OPTIMIZE-opcache-wipe'))->toBe($kaltstart + 1)
-        // No leftover from the old position: stripped and re-inserted, not appended.
-        ->and(substr_count($patched, 'OPTIMIZE-opcache-wipe'))->toBe(2);
-});
-
-it('re-patches when only one of the two extraction sites carries the wipe', function (): void {
-    hpSandbox($this->tree, [HP_ENV => "// opcache.file_cache\n".hpEnvExtraktion(wipe: 'kaltstart')."\n"]);
+it('leaves upstream opcache code alone', function (): void {
+    // 4.9.0 names its own wipe `clearOpcacheFileCache()` and carries the directive text the
+    // old phase 3 grepped for; neither is ours to touch.
+    $upstream = "        clearOpcacheFileCache()\n            \"opcache.file_cache=\\\"\$dir\\\"\"\n";
+    hpSandbox($this->tree, [HP_ENV => $upstream]);
 
     $process = hpRun($this->tree);
 
     expect($process->getExitCode())->toBe(0)
-        ->and($process->getOutput())->not->toContain('[=] Phase 3b opcache-Wipe bereits vorhanden')
-        ->and(substr_count(File::get($this->tree.'/'.HP_ENV), 'OPTIMIZE-opcache-wipe'))->toBe(2);
-});
-
-it('fails loudly when the cold boot path no longer holds an extraction call', function (): void {
-    // Models the next upstream rename. Reaching only the background path is exactly
-    // the no-op that was reported as success for a whole framework major.
-    $file = "// opcache.file_cache\n".hpEnvExtraktion(kaltstartAnker: false, wipe: 'keiner')."\n";
-    hpSandbox($this->tree, [HP_ENV => $file]);
-
-    $first = hpRun($this->tree);
-
-    expect($first->getExitCode())->toBe(1)
-        ->and($first->getErrorOutput())->toContain('ausserhalb von fun initialize()')
-        ->and($first->getErrorOutput())->toContain('kein Halbstand')
-        ->and($first->getOutput())->not->toContain('Fertig.')
-        ->and(File::get($this->tree.'/'.HP_ENV))->toBe($file);
-
-    // And it stays loud: no residue of the failed attempt may satisfy the
-    // idempotency check on the next run.
-    $second = hpRun($this->tree);
-
-    expect($second->getExitCode())->toBe(1)
-        ->and($second->getOutput())->not->toContain('[=] Phase 3b opcache-Wipe bereits vorhanden')
-        ->and(File::get($this->tree.'/'.HP_ENV))->toBe($file);
+        ->and($process->getOutput())->toContain('[=] keine opcache-Altlast')
+        ->and(File::get($this->tree.'/'.HP_ENV))->toBe($upstream);
 });
 
 /*
@@ -912,9 +719,9 @@ it('reports every intervention as already applied when no fixture is overridden'
 
     expect($process->getExitCode())->toBe(0)
         ->and($process->getOutput())->toContain('Fertig.')
-        // Eight interventions per target, and only the build target exists here,
+        // Seven interventions per target (the opcache cleanup among them), and only the build target exists here,
         // plus the deeplink verify step — which reports `[=]` as well, so an
         // idempotent run really is all-`[=]`.
-        ->and(substr_count($process->getOutput(), '    [='))->toBe(9)
+        ->and(substr_count($process->getOutput(), '    [='))->toBe(8)
         ->and($process->getOutput())->not->toContain('[+]');
 });

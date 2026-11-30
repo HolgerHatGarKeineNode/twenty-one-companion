@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
-# Wendet die OPTIMIZE-Bootzeit-Patches idempotent auf die NativePHP-Kotlin-Dateien an.
+# Wendet unsere lokalen Patches idempotent auf die NativePHP-Kotlin-Dateien an
+# (FileChooser, Icon-Hintergrund, Gradle-Strip und -Signatur). Ziel ist, so nah wie
+# moeglich am Paket zu bleiben: deckt ein NativePHP-Release einen Patch ab, fliegt er raus.
 #
 # ZWEI ZIELE:
 #   1. vendor/nativephp/mobile/resources/androidstudio/…  (Template — Quelle beim
@@ -11,7 +13,7 @@
 # NUTZUNG: nach composer install/update UND vor jedem gradlew-Build ausführen:
 #   bash scripts/apply-vendor-patches.sh
 #
-# Idempotent. Siehe OPTIMIZE.md.
+# Idempotent.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,173 +35,29 @@ TARGETS=(
   "nativephp/android|Build (nativephp)"
 )
 
-# Zustand des opcache-Wipes in einer LaravelEnvironment.kt, als drei Zahlen:
-#   <Extraktionsstellen> <Wipe-Zeilen> <Wipe-Zeilen innerhalb von fun initialize()>
-# Die dritte Zahl ist die eigentliche Aussage: NUR `fun initialize()` ist der
-# Kaltstart-Pfad (MainActivity.kt ruft ihn zweimal). Eine Wipe-Zeile irgendwo
-# sonst in der Datei beweist nichts.
-opcache_wipe_zustand() {  # $1 = Pfad zu LaravelEnvironment.kt
-  awk '
-    /^[ \t]*fun initialize\(\) \{/ { match($0, /^[ \t]*/); ein = substr($0, 1, RLENGTH); in_init = 1 }
-    in_init && $0 == (ein "}") { in_init = 0 }
-    /^[ \t]*val didExtract = / { anker++ }
-    /OPTIMIZE-opcache-wipe/ { wipes++; if (in_init) kalt++ }
-    END { printf "%d %d %d\n", anker+0, wipes+0, kalt+0 }
-  ' "$1"
-}
-
-patch_opcache_wipe() {  # $1 = Pfad zu LaravelEnvironment.kt
+entferne_opcache_altlast() {  # $1 = Pfad zu LaravelEnvironment.kt
   local f="$1"
-  # Phase 3b: opcache-file_cache bei JEDER Bundle-Extraktion wipen. Sonst serviert
-  # opcache (validate_timestamps=0) nach einem App-Update stalen Bytecode der
-  # Vorversion (gleiche Dateipfade, neuer Inhalt) — u.a. kompilierte Blades mit
-  # veralteten @vite-Refs -> ViteException/500. Versions-scoped statt per-Request-stat.
-  # rm -rf statt File.deleteRecursively(): der Codebase misstraut deleteRecursively
-  # (folgt dem storage-Symlink -> löscht persisted_data, siehe Kommentar in extract).
-  # Der opcache-Ordner hat zwar keine Symlinks, aber wir nutzen den vertrauten Weg.
+  # ENTFERNT am 2026-11-30 (NativePHP 4.9.0): die Patches "Phase 3" (opcache.file_cache
+  # in die on-device php.ini) und "Phase 3b" (den Cache bei jeder Bundle-Extraktion
+  # leeren). Upstream macht seit PR #764 beides selbst: `opcacheSettings()` setzt
+  # `opcache.file_cache` auf `cacheDir/opcache` und `validate_timestamps=0` nur im
+  # Release, und jede Extraktion ruft `clearOpcacheFileCache()`, bevor PHP laeuft —
+  # derselbe Schutz gegen stalen Bytecode nach einem App-Update, den 3b erzwang.
+  # Phase 3 griff unter 4.9.0 schon nicht mehr (ihr `grep -q opcache.file_cache` traf
+  # den Upstream-Text), 3b leerte nur noch `filesDir/opcache`, das niemand mehr nutzt.
+  # Bei einem Downgrade unter 4.9.0 muessen beide zurueck — sie stehen in der
+  # Git-History dieser Datei.
   #
-  # ANKER NACHGEZOGEN am 2026-09-01 (NativePHP 4.3.1) — und das ist der Grund, warum
-  # diese Funktion so viel mehr prueft als "steht der Marker drin":
-  # Unter 3.3.7 sass `val didExtract = extractLaravelBundle()` bei :172 IM Kaltstart-
-  # Pfad, der Patch griff dort. 4.3.1 hat den Pfad umgebaut auf
-  # `extractionLock.withLock { extractLaravelBundleUnlocked() }` (:207-208); der alte
-  # Anker traf danach nur noch `initializeForBackground()` (:1004) — eine Funktion mit
-  # NULL Aufrufern in 4.3.1 und im generierten Projekt (gegengeprueft mit
-  # `initializeEnvironmentAsync` als Positivkontrolle: Definition UND Aufrufstelle).
-  # Der Wipe deckte also keinen einzigen ausgefuehrten Pfad mehr ab — und meldete
-  # weiter `[+]`. Genau die Klasse "gruenes Licht auf einem Defekt", gegen die der
-  # Rest dieser Datei gebaut ist, eine Ebene hoeher.
-  #
-  # ANKER ERNEUT NACHGEZOGEN am 2026-09-22 (NativePHP 4.5.1) — dieselbe Drift ein
-  # zweites Mal, nur hat die Lage-Kontrolle sie diesmal GEFANGEN statt sie
-  # durchzuwinken. 4.5.1 setzt das Extraktionsergebnis im Kaltstart-Pfad aus zwei
-  # Quellen zusammen (LaravelEnvironment.kt :197-199):
-  #     val didBundle  = extractLaravelBundleUnlocked()
-  #     val didPending = applyPendingUpdatesUnlocked()
-  #     val didExtract = didBundle || didPending
-  # Der 4.3.1-Anker `val didExtract = extractLaravelBundle[Unlocked]()` traf im
-  # 4.5.1-Template danach GENAU EINE Zeile, und die liegt wieder in
-  # `initializeForBackground()`, wieder mit NULL Aufrufern (gegengeprueft ueber
-  # Template UND generiertes Projekt; Positivkontrolle `fun initialize()`:
-  # Definition plus zwei Aufrufstellen in MainActivity.kt).
-  #
-  # KEINE Zeilennummern in diesem Block — hier stand bis zur Pruefung am
-  # 2026-09-22 ein ":887", und die Gegenmessung fand dieselbe Zeile bei :881.
-  # Beide Zahlen stimmten, sie zaehlten nur verschieden gepatchte Baeume: die
-  # frueheren Patches dieses Skripts fuegen oberhalb Zeilen ein. Eine Zahl, die
-  # vom Patch-Zustand des Baums abhaengt, belegt hier nichts — der zitierte
-  # Quelltext und der Funktionsname tun es, und beide sind per grep pruefbar.
-  # Den Kaltstart-Pfad traf er gar nicht mehr, und der Lauf fiel mit
-  # "der Wipe landet ausserhalb von fun initialize()" rot aus.
-  #
-  # Verankert ist seitdem nur noch die ERGEBNISZEILE `val didExtract = ` am
-  # Zeilenanfang (fuehrende Leerzeichen erlaubt, ein `// val didExtract = …` in
-  # einem Kommentar dadurch nicht — im generierten Projekt steht genau so einer).
-  # Sie steht an jeder ausgefuehrten Extraktionsstelle, unabhaengig davon, woraus
-  # das Ergebnis zusammengesetzt wird. `private fun extractLaravelBundle()`
-  # (4.5.1 :223) traegt keine solche Zeile und braucht auch keinen Wipe: null
-  # Aufrufer, gemessen wie oben.
-  #
-  # Deshalb wird nicht die ANWESENHEIT des Markers geprueft, sondern seine LAGE:
-  # mindestens eine Wipe-Zeile muss innerhalb von `fun initialize()` stehen, und
-  # jede Extraktionsstelle muss eine tragen (sonst waere es ein Halbstand). Die
-  # Idempotenz-Abfrage prueft dasselbe — ein alter, falsch platzierter Wipe darf
-  # nicht als "bereits vorhanden" durchgehen, sonst zementiert der naechste Lauf
-  # genau den Zustand, der hier behoben wird.
-  local anker wipes kalt alt=0 fehler=""
-  read -r anker wipes kalt <<<"$(opcache_wipe_zustand "$f")"
-  if [ "$kalt" -ge 1 ] && [ "$wipes" -eq "$anker" ]; then
-    echo "    [=] Phase 3b opcache-Wipe bereits vorhanden"
-    return 0
-  fi
-  cp "$f" "$f.vor-patch"
-  # Reste einer frueheren Skriptfassung entfernen, bevor neu eingesetzt wird. Die
-  # Wipe-Zeile ist immer eine GANZE Zeile mit diesem Marker und stammt immer aus
-  # diesem Skript — Vendor-Code traegt ihn nie. Ohne diesen Schritt stuende der
-  # tote Wipe aus 3.3.7 zusaetzlich zum neuen in der Datei.
-  if [ "$wipes" -gt 0 ]; then
-    alt=1
+  # Was bleibt, ist das Aufraeumen: ein Template oder Projekt, das ein frueherer Lauf
+  # gepatcht hat, traegt noch die Wipe-Zeile. Sie ist immer eine GANZE Zeile mit dem
+  # Marker `OPTIMIZE-opcache-wipe` und stammt immer aus diesem Skript — Vendor-Code
+  # traegt ihn nie.
+  if grep -q 'OPTIMIZE-opcache-wipe' "$f"; then
     { grep -v 'OPTIMIZE-opcache-wipe' "$f" || true; } > "$f.tmp" && mv "$f.tmp" "$f"
-  fi
-  awk '
-    /^[ \t]*val didExtract = / {
-      print
-      match($0, /^[ \t]*/)
-      print substr($0, 1, RLENGTH) "if (didExtract) runCatching { Runtime.getRuntime().exec(arrayOf(\"rm\", \"-rf\", File(context.filesDir, \"opcache\").absolutePath)).waitFor() } // OPTIMIZE-opcache-wipe: kein stale Bytecode bei Updates"
-      next }
-    { print }
-  ' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
-  read -r anker wipes kalt <<<"$(opcache_wipe_zustand "$f")"
-  if [ "$anker" -eq 0 ]; then
-    fehler="keine Extraktionsstelle gefunden (Zeile 'val didExtract = ')"
-  elif [ "$kalt" -eq 0 ]; then
-    fehler="der Wipe landet ausserhalb von fun initialize() — der Kaltstart-Pfad bliebe ungedeckt"
-  elif [ "$wipes" -ne "$anker" ]; then
-    fehler="nur $wipes von $anker Extraktionsstellen gedeckt — Halbstand"
-  fi
-  if [ -n "$fehler" ]; then
-    mv "$f.vor-patch" "$f"
-    echo "FEHLER: opcache-Wipe-Patch griff nicht ($f) — $fehler." >&2
-    echo "        NativePHP hat den Extraktionspfad umgebaut. Der Wipe MUSS im" >&2
-    echo "        Kaltstart-Pfad sitzen: ohne ihn ueberlebt nach einem App-Update" >&2
-    echo "        der Bytecode der Vorversion (validate_timestamps=0, file_cache in" >&2
-    echo "        filesDir) und trifft auf ein neues Bundle." >&2
-    echo "        Datei auf den Vendor-Stand zurueckgesetzt — kein Halbstand." >&2
-    exit 1
-  fi
-  rm -f "$f.vor-patch"
-  if [ "$alt" -eq 1 ]; then
-    echo "    [+] Phase 3b opcache-Wipe neu gesetzt (alte Lage deckte den Kaltstart-Pfad nicht)"
+    echo "    [+] opcache-Altlast entfernt (NativePHP leert den Cache seit 4.9.0 selbst)"
   else
-    echo "    [+] Phase 3b opcache-Wipe bei Extraktion"
+    echo "    [=] keine opcache-Altlast"
   fi
-}
-
-patch_env() {  # $1 = Pfad zu LaravelEnvironment.kt
-  local f="$1"
-  # Phase 3: opcache.file_cache in die on-device php.ini. Ein awk-Pass, zwei Anker:
-  # mkdirs vor `val phpIni = """`, die opcache-Direktiven nach der openssl.cafile-Zeile.
-  # (config:cache/view:cache/event:cache bewusst NICHT gepatcht — config:cache friert
-  # nativephp-internal.running=false ein und sperrt den Chat; siehe OPTIMIZE.md Phase 5.)
-  if ! grep -q 'opcache.file_cache' "$f"; then
-    # EIN awk-Pass, aber ZWEI unabhaengige Anker — und bis zum 2026-09-01 lief das
-    # `mv` VOR der Pruefung. Traf nur einer der beiden, blieb der Halbstand liegen,
-    # und der naechste Lauf las ihn ueber `grep -q opcache.file_cache` als "schon
-    # gepatcht": `[=]`, und die fehlende Haelfte kam nie zurueck. In der anderen
-    # Richtung (nur mkdirs traf) haette jeder Folgelauf eine WEITERE mkdirs-Zeile
-    # eingefuegt. Deshalb: Sicherungskopie, beide Haelften einzeln geprueft, bei
-    # jedem Fehlschlag der Vendor-Stand zurueck.
-    cp "$f" "$f.vor-patch"
-    awk '
-      /val phpIni = """/ && !d1 {
-        print "                File(context.filesDir, \"opcache\").mkdirs() // OPTIMIZE"; d1=1 }
-      /openssl\.cafile=/ && !d2 {
-        print
-        print "opcache.enable=1"; print "opcache.enable_cli=1"
-        print "opcache.file_cache=\"${context.filesDir.absolutePath}/opcache\""
-        print "opcache.file_cache_only=1"; print "opcache.validate_timestamps=0"
-        d2=1; next }
-      { print }
-    ' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
-    local fehler=""
-    if ! grep -q 'mkdirs() // OPTIMIZE' "$f"; then
-      fehler="Anker 1 (val phpIni) nicht getroffen — das opcache-Verzeichnis wuerde nie angelegt"
-    elif ! grep -q 'opcache.file_cache' "$f"; then
-      fehler="Anker 2 (openssl.cafile) nicht getroffen — keine opcache-Direktiven in der php.ini"
-    fi
-    if [ -n "$fehler" ]; then
-      mv "$f.vor-patch" "$f"
-      echo "FEHLER: opcache-Patch griff nicht ($f) — $fehler." >&2
-      echo "        Anker gedriftet (NativePHP-Update?). Datei auf den Vendor-Stand" >&2
-      echo "        zurueckgesetzt — kein Halbstand." >&2
-      exit 1
-    fi
-    rm -f "$f.vor-patch"
-    echo "    [+] Phase 3 opcache.file_cache"
-  else
-    echo "    [=] Phase 3 opcache.file_cache bereits gesetzt"
-  fi
-  patch_opcache_wipe "$f"
   # ENTFERNT am 2026-09-01 (NativePHP 4.3.1): der Extract-Gate-Patch. Upstream
   # loest denselben Bug jetzt selbst — LaravelEnvironment.kt:281-293 liest
   # `currentId` primaer aus der `.version`-Datei, die bei der Extraktion mit der
@@ -684,26 +542,13 @@ pruefe_deeplink_scoping() {  # $1 = Pfad zu RunsAndroid.php
   echo "    [=] Deeplink-Scoping liegt bei NativePHP selbst (Verhaltensprobe bestanden)"
 }
 
-# ── Messschalter ───────────────────────────────────────────────────────────────
-# OPTIMIZE_SKIP="opcache" laesst einzelne Patches AUS, damit ihr Nutzen
-# gegen eine Baseline messbar wird. Ohne das laesst sich nicht pruefen, ob ein
-# Bootzeit-Patch ueberhaupt noch etwas bringt — und ein Patch, der nichts bringt,
-# kostet trotzdem Pflege und verteuert jeden spaeteren NativePHP-Umstieg.
-# NUR fuer Messlaeufe. Ein Release-Build laeuft ohne diese Variable.
-# Seit dem Wegfall des Queue-Delay-Patches (4.3.1) ist `opcache` der einzige
-# Schluessel; die Mechanik bleibt, weil der naechste Bootzeit-Patch sie braucht.
-uebersprungen() {  # $1 = Schluessel
-  case " ${OPTIMIZE_SKIP:-} " in *" $1 "*) return 0 ;; *) return 1 ;; esac
-}
-[ -n "${OPTIMIZE_SKIP:-}" ] && echo "  ⚠️  MESSLAUF — uebersprungen: $OPTIMIZE_SKIP"
-
 any=0
 for entry in "${TARGETS[@]}"; do
   base="${entry%%|*}"; label="${entry##*|}"
   env_f="$base/$REL_ENV"; main_f="$base/$REL_MAIN"
   if [ -f "$env_f" ] && [ -f "$main_f" ]; then
     echo "  $label:"
-    uebersprungen opcache || patch_env "$env_f"
+    entferne_opcache_altlast "$env_f"
     patch_filechooser_main "$main_f"
     [ -f "$base/$REL_WEBVIEW" ] && patch_filechooser_webview "$base/$REL_WEBVIEW"
     [ -f "$base/$REL_ICONBG" ] && patch_iconbg "$base/$REL_ICONBG"
@@ -717,11 +562,11 @@ done
 [ $any -eq 1 ] || { echo "Kein Ziel gefunden — composer install / native:run gelaufen?"; exit 1; }
 
 echo "  Deeplinks (vendor PHP):"
-# KEIN OPTIMIZE_SKIP-Schluessel fuer diesen Schritt — bewusst. OPTIMIZE_SKIP dient
-# dazu, einen BOOTZEIT-Patch gegen eine Baseline zu messen; das Deeplink-Scoping
-# misst nichts, es entscheidet, ob die App den ganzen Portal-Host beansprucht.
-# Ein Schalter dafuer waere genau der Schalter, der in einem Release-Lauf gesetzt
-# bliebe und den v1.9.4-Fehler wiederholte.
+# KEIN Schalter zum Ueberspringen dieses Schritts — bewusst. Das Deeplink-Scoping
+# entscheidet, ob die App den ganzen Portal-Host beansprucht; ein Schalter dafuer
+# waere genau der, der in einem Release-Lauf gesetzt bliebe und den v1.9.4-Fehler
+# wiederholte. (Bis 2026-11-30 gab es OPTIMIZE_SKIP fuer Bootzeit-Messlaeufe; es fiel
+# mit dem letzten Bootzeit-Patch weg.)
 #
 # Bis 2026-09-01 stand hier ein stilles "uebersprungen (nicht vorhanden)": ein
 # fehlendes Ziel druckte eine Zeile und der Lauf endete mit exit 0. Jeder andere

@@ -198,24 +198,9 @@ function deeplinkSandbox(string $sandbox, ?string $vendorTarget = null, ?string 
     // The behavioral probe pruefe_deeplink_scoping() shells out to, relative to the
     // script's own directory — has to sit next to it in every sandbox as well.
     File::copy(base_path('scripts/deeplink-scoping-probe.php'), $sandbox.'/scripts/deeplink-scoping-probe.php');
-    // Phase 3 is satisfied by its marker alone. Phase 3b is not: it measures WHERE the
-    // wipe sits — inside `fun initialize()`, the cold boot path — so this fixture has
-    // to carry the 4.3.1 boot shape even though the deeplink branch is what is
-    // measured here. Its own controls live in VendorPatchHalfStateTest.
+    // No residue of the removed opcache patches: the deeplink branch is what is measured here.
     File::put($kotlin.'/bridge/LaravelEnvironment.kt', <<<'KT'
-        // opcache.file_cache
-            fun initialize() {
-                extractionLock.withLock {
-                    val didExtract = extractLaravelBundleUnlocked()
-                    if (didExtract) runCatching { } // OPTIMIZE-opcache-wipe
-                    setupEnvironment(didExtract)
-                }
-            }
-
-            fun initializeForBackground() {
-                val didExtract = extractLaravelBundle()
-                if (didExtract) runCatching { } // OPTIMIZE-opcache-wipe
-            }
+        // LaravelEnvironment.kt
         KT);
     File::put($kotlin.'/ui/MainActivity.kt', <<<'KT'
         // FILE_CHOOSER_REQUEST_CODE

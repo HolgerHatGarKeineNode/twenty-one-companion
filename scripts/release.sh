@@ -547,9 +547,9 @@ if [ -z "${SKIP_BUILD:-}" ]; then
         php artisan native:plugin:validate "$PLUGIN" --no-interaction
     done
 
-    echo "→ Boot-Optimierungs-Patches auf die NativePHP-Templates anwenden (opcache etc.) …"
+    echo "→ Lokale Patches auf die NativePHP-Templates anwenden …"
     # Muss VOR native:package laufen: patcht die vendor-Templates, damit ein
-    # etwaiges Neu-Scaffolding die Optimierungen enthält. Idempotent + fail-fast.
+    # etwaiges Neu-Scaffolding die Patches enthält. Idempotent + fail-fast.
     bash scripts/apply-vendor-patches.sh
 
     echo "→ Nativen Unterbau gegen das installierte NativePHP pruefen …"
