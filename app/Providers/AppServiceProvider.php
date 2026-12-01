@@ -4,6 +4,7 @@ namespace App\Providers;
 
 use App\Portal\NativePortalAffordances;
 use App\Portal\PortalApiCatalog;
+use App\Portal\PreferenceDisplayTimezone;
 use App\Services\AndroidManifestPatcher;
 use App\Services\AppPreferences;
 use App\Services\BrandResolver;
@@ -13,6 +14,7 @@ use App\Services\PortalAuth;
 use App\Services\PortalWriter;
 use App\Support\Clock;
 use Carbon\CarbonImmutable;
+use Einundzwanzig\Group\Portal\DisplayTimezone;
 use Einundzwanzig\Group\Portal\PortalAffordances;
 use Einundzwanzig\Group\Portal\PortalCatalog;
 use Illuminate\Console\Events\CommandFinished;
@@ -87,6 +89,10 @@ class AppServiceProvider extends ServiceProvider
          * never reaches its app.
          */
         $this->app->scoped(PortalAffordances::class, NativePortalAffordances::class);
+
+        // The package pages format their dates in this zone — the user's setting, not the
+        // package's web default (issue #4: the Portal delivers UTC).
+        $this->app->scoped(DisplayTimezone::class, PreferenceDisplayTimezone::class);
     }
 
     /**

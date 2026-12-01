@@ -9,6 +9,7 @@ use App\Data\Portal\MapMeetupData;
 use App\Data\Portal\MeetupEventData;
 use App\Data\Portal\MobileMeetupData;
 use App\Services\PortalApi;
+use App\Support\Clock;
 use Carbon\CarbonImmutable;
 use Einundzwanzig\Group\Portal\BuildsPortalIndex;
 use Einundzwanzig\Group\Portal\PortalCatalog;
@@ -142,8 +143,9 @@ final class PortalApiCatalog implements PortalCatalog
     /** @return list<PortalEvent> */
     public function events(string $from, string $to): array
     {
-        $start = CarbonImmutable::parse($from)->startOfDay();
-        $end = CarbonImmutable::parse($to)->endOfDay();
+        // The range is in DAYS of the user's clock, like the list that groups by them.
+        $start = CarbonImmutable::parse($from, Clock::timezone())->startOfDay();
+        $end = CarbonImmutable::parse($to, Clock::timezone())->endOfDay();
         if ($end->lessThan($start)) {
             return [];
         }
@@ -345,7 +347,11 @@ final class PortalApiCatalog implements PortalCatalog
             return null;
         }
 
-        return $value instanceof CarbonImmutable ? $value : CarbonImmutable::parse((string) $value);
+        $instant = $value instanceof CarbonImmutable ? $value : CarbonImmutable::parse((string) $value, 'UTC');
+
+        // The DTOs hold the Portal's UTC instants; the package pages format what they get
+        // (issue #4), so they get it on the user's clock.
+        return Clock::toDisplay($instant);
     }
 
     /** @return Collection<int, MobileMeetupData> */

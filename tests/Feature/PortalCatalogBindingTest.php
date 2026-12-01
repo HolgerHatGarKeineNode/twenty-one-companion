@@ -9,7 +9,10 @@ use App\Http\Integrations\Portal\Requests\GetMeetupEventsRequest;
 use App\Http\Integrations\Portal\Requests\GetMobileMeetupsRequest;
 use App\Portal\NativePortalAffordances;
 use App\Portal\PortalApiCatalog;
+use App\Portal\PreferenceDisplayTimezone;
 use App\Services\PortalApi;
+use Carbon\CarbonImmutable;
+use Einundzwanzig\Group\Portal\DisplayTimezone;
 use Einundzwanzig\Group\Portal\PortalAffordances;
 use Einundzwanzig\Group\Portal\PortalCatalog;
 use Einundzwanzig\Group\Portal\PortalStatus;
@@ -50,6 +53,8 @@ beforeEach(function (): void {
 it('overrides the package HTTP default', function () {
     expect(app(PortalCatalog::class))->toBeInstanceOf(PortalApiCatalog::class);
     expect(app(PortalAffordances::class))->toBeInstanceOf(NativePortalAffordances::class);
+    // The package's date zone is the user's setting, not the web default (issue #4).
+    expect(app(DisplayTimezone::class))->toBeInstanceOf(PreferenceDisplayTimezone::class);
     // The app shares natively — the surface labels its button accordingly ("Teilen" instead
     // of "Link teilen").
     expect(app(PortalAffordances::class)->canShareNatively())->toBeTrue();
@@ -111,6 +116,71 @@ it('delivers dates ascending with their meetup flattened in', function () {
     // and without it the row could not point at its meetup.
     expect($events[0]->meetupSlug)->toBe('einundzwanzig-franken');
     expect($events[0]->meetupName)->toBe('Einundzwanzig Franken');
+});
+
+it('hands every Portal date out on the user\'s clock, not in UTC (issue #4)', function () {
+    // The Portal delivers UTC; the package pages format what the catalog gives them. Before
+    // #4 a Darmstadt meetup at 18:30 CET read „17:30" in the list.
+    withoutPortalToken();
+    withTimezone('Europe/Berlin');
+    MockClient::global([
+        GetMobileMeetupsRequest::class => MockResponse::make([
+            mobileMeetupFixture(['next_event_start' => '2026-12-01 17:30']),
+        ]),
+        GetMeetupEventsRequest::class => MockResponse::make([
+            // 23:30 UTC on the 1st is 00:30 on the 2nd in Berlin — the day bucket follows.
+            meetupEventFixture(['id' => 7, 'start' => '2026-12-01 23:30']),
+        ]),
+    ]);
+
+    $meetups = app(PortalCatalog::class)->meetups();
+    expect($meetups[0]->nextEventStart?->format('Y-m-d H:i T'))->toBe('2026-12-01 18:30 CET');
+    expect($meetups[0]->nextEventStart?->getTimestamp())->toBe(strtotime('2026-12-01 17:30:00 UTC'));
+
+    $events = app(PortalCatalog::class)->events('2026-12-01', '2026-12-31');
+    expect($events[0]->day())->toBe('2026-12-02');
+    expect($events[0]->start->format('H:i'))->toBe('00:30');
+
+    // A different setting moves the same instant — the binding reads the preference.
+    withTimezone('America/New_York');
+    expect(app(PortalCatalog::class)->meetups()[0]->nextEventStart?->format('H:i'))->toBe('12:30');
+});
+
+it('starts the date window at today on the user\'s clock (issue #4)', function () {
+    // 01:00 UTC on the 2nd is the evening of the 1st in New York: tonight's 20:30 must stay
+    // in, yesterday's 22:00 must stay out.
+    withoutPortalToken();
+    withTimezone('America/New_York');
+    $this->travelTo(CarbonImmutable::parse('2026-12-02 01:00:00', 'UTC'));
+    MockClient::global([
+        GetMeetupEventsRequest::class => MockResponse::make([
+            meetupEventFixture(['id' => 77, 'start' => '2026-12-02 01:30']),
+            meetupEventFixture(['id' => 76, 'start' => '2026-12-01 03:00']),
+        ]),
+    ]);
+
+    [$from, $to] = app(PortalCatalog::class)->indexEventWindow();
+    expect($from)->toBe('2026-12-01');
+
+    $ids = array_map(fn ($e) => $e->id, app(PortalCatalog::class)->events($from, $to));
+    // The mock answers every monthly request alike, hence unique.
+    expect(array_values(array_unique($ids)))->toBe([77]);
+});
+
+it('shows the user\'s clock on the rendered package meetup list (issue #4)', function () {
+    withoutPortalToken();
+    withTimezone('Europe/Berlin');
+    MockClient::global([
+        GetMobileMeetupsRequest::class => MockResponse::make([
+            mobileMeetupFixture(['next_event_start' => '2026-12-01 17:30']),
+        ]),
+        GetMeetupEventsRequest::class => MockResponse::make([]),
+    ]);
+
+    $html = (string) $this->get(route('group.bereich.meetups'))->assertOk()->getContent();
+
+    expect($html)->toContain('18:30');
+    expect($html)->not->toContain('17:30');
 });
 
 it('treats the Portal placeholder image as NO image', function () {
